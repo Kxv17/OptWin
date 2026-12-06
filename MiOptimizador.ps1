@@ -1,5 +1,5 @@
 # ==========================================================
-#  MI OPTIMIZADOR DE WINDOWS  (version con interfaz grafica)
+#  MI OPTIMIZADOR DE WINDOWS 
 #  - Todo es local: no descarga ni ejecuta nada de internet
 #  - Cada ajuste guarda el valor original y se puede revertir
 #  - Crea un punto de restauracion antes de aplicar
