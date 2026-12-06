@@ -176,18 +176,36 @@ $Tweaks = @(
        Apply = { Set-Reg 'vbs' 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled' 0 } },
 
     @{ Id='limpieza'; Nombre='Limpieza de temporales y caché'; Riesgo='Bajo'
-       Desc='Borra temporales, caché de Windows Update y papelera. No se puede revertir (solo es basura).'
+       Desc='Borra temporales, caché de Windows Update, reportes de errores, volcados de memoria, papelera y caché DNS. No se puede revertir (solo es basura).'
        Default=$true; Reinicio=$false; SinUndo=$true
        Apply = {
            $antes = Get-FreeGB
+           Log '   Temporales del usuario y del sistema...'
            Remove-Item "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
            Remove-Item "$env:SystemRoot\Temp\*" -Recurse -Force -ErrorAction SilentlyContinue
+           Log '   Caché de Windows Update...'
            Stop-Service wuauserv, bits -Force -ErrorAction SilentlyContinue
            Remove-Item "$env:SystemRoot\SoftwareDistribution\Download\*" -Recurse -Force -ErrorAction SilentlyContinue
            Start-Service bits, wuauserv -ErrorAction SilentlyContinue
+           Log '   Reportes de errores y volcados de memoria...'
+           Remove-Item "$env:ProgramData\Microsoft\Windows\WER\ReportArchive\*" -Recurse -Force -ErrorAction SilentlyContinue
            Remove-Item "$env:ProgramData\Microsoft\Windows\WER\ReportQueue\*" -Recurse -Force -ErrorAction SilentlyContinue
+           Remove-Item "$env:SystemRoot\MEMORY.DMP" -Force -ErrorAction SilentlyContinue
+           Remove-Item "$env:SystemRoot\Minidump\*" -Recurse -Force -ErrorAction SilentlyContinue
+           Log '   Papelera y caché DNS...'
            Clear-RecycleBin -Force -ErrorAction SilentlyContinue
            ipconfig /flushdns | Out-Null
+           Log ("   Espacio libre en C: {0} GB -> {1} GB" -f $antes, (Get-FreeGB))
+       } },
+
+    @{ Id='dism'; Nombre='Limpieza de componentes antiguos de Windows (DISM)'; Riesgo='Bajo'
+       Desc='Elimina versiones viejas de componentes tras las actualizaciones. Puede tardar varios minutos; la ventana sigue respondiendo.'
+       Default=$true; Reinicio=$false; SinUndo=$true
+       Apply = {
+           $antes = Get-FreeGB
+           Log '   Ejecutando DISM, esto puede tardar varios minutos...'
+           $p = Start-Process dism.exe -ArgumentList '/online /Cleanup-Image /StartComponentCleanup' -WindowStyle Hidden -PassThru
+           while (-not $p.HasExited) { Start-Sleep -Milliseconds 300; Pump }
            Log ("   Espacio libre en C: {0} GB -> {1} GB" -f $antes, (Get-FreeGB))
        } }
 )
