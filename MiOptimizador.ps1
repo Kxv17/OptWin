@@ -1,18 +1,22 @@
-﻿# ==========================================================
-#  MI OPTIMIZADOR DE WINDOWS (juegos / rendimiento)
+# ==========================================================
+#  MI OPTIMIZADOR DE WINDOWS  (version con interfaz grafica)
 #  - Todo es local: no descarga ni ejecuta nada de internet
 #  - Cada ajuste guarda el valor original y se puede revertir
 #  - Crea un punto de restauracion antes de aplicar
 # ==========================================================
 
 $ErrorActionPreference = 'Stop'
-$Host.UI.RawUI.WindowTitle = 'Mi Optimizador'
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
 # ---- Pedir permisos de administrador ----
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $admin) {
-    Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
-    exit
+    if ($PSCommandPath) {
+        Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -STA -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    } else {
+        [Windows.MessageBox]::Show("Necesitas abrir PowerShell como administrador.`n`nClic derecho en Inicio > Terminal (Administrador), y vuelve a pegar el comando.", 'Mi Optimizador', 'OK', 'Warning') | Out-Null
+    }
+    return
 }
 
 $StateDir  = Join-Path $env:ProgramData 'MiOptimizador'
@@ -20,10 +24,25 @@ $StateFile = Join-Path $StateDir 'estado.json'
 $LogFile   = Join-Path $StateDir 'registro.log'
 if (-not (Test-Path $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
 
+$script:LogBox = $null
+$script:Window = $null
+
 # ---------------- Utilidades ----------------
-function Log([string]$msg, [string]$color = 'Gray') {
-    Write-Host $msg -ForegroundColor $color
+function Pump {
+    if ($script:Window) { $script:Window.Dispatcher.Invoke([Action]{}, [Windows.Threading.DispatcherPriority]::Background) }
+}
+
+function Log([string]$msg, [string]$color = '') {
     Add-Content -Path $LogFile -Value ("{0}  {1}" -f (Get-Date -Format 's'), $msg)
+    if ($script:LogBox) {
+        $script:LogBox.AppendText($msg + "`r`n")
+        $script:LogBox.ScrollToEnd()
+        Pump
+    }
+}
+
+function Msg([string]$text, [string]$title = 'Mi Optimizador', [string]$buttons = 'OK', [string]$icon = 'Information') {
+    return [Windows.MessageBox]::Show($text, $title, $buttons, $icon)
 }
 
 function Load-State {
@@ -56,7 +75,7 @@ function Set-Reg {
         }
         Set-ItemProperty -Path $Path -Name $Name -Value $Value -Type $Type -Force
     } catch {
-        Log "   Aviso: no se pudo cambiar $Name ($($_.Exception.Message))" 'Yellow'
+        Log "   Aviso: no se pudo cambiar $Name ($($_.Exception.Message))"
     }
 }
 
@@ -66,7 +85,7 @@ function Restore-Reg([string]$Tweak) {
         try {
             if ($e.Existed) { Set-ItemProperty -Path $e.Path -Name $e.Name -Value $e.Value -Type $e.Type -Force }
             else { Remove-ItemProperty -Path $e.Path -Name $e.Name -ErrorAction SilentlyContinue }
-        } catch { Log "   Aviso: no se pudo restaurar $($e.Name)" 'Yellow' }
+        } catch { Log "   Aviso: no se pudo restaurar $($e.Name)" }
     }
     $script:State = @($script:State | Where-Object { $_.Tweak -ne $Tweak })
 }
@@ -76,21 +95,21 @@ $TieneBateria = [bool](Get-CimInstance Win32_Battery -ErrorAction SilentlyContin
 
 # ---------------- Definicion de ajustes ----------------
 $Tweaks = @(
-    @{ Id='energia'; Nombre='Plan de energia "Maximo rendimiento"'; Riesgo='Bajo'
-       Desc = $(if ($TieneBateria) { 'Quita el ahorro de energia. OJO: es una laptop, gasta bateria y calienta mas.' } else { 'CPU siempre lista, sin ahorro de energia. Mas consumo y calor.' })
+    @{ Id='energia'; Nombre='Plan de energía "Máximo rendimiento"'; Riesgo='Bajo'
+       Desc = $(if ($TieneBateria) { 'Quita el ahorro de energía. Ojo: es una laptop, gasta más batería y calienta más.' } else { 'CPU siempre lista, sin ahorro de energía. Más consumo y calor.' })
        Default = (-not $TieneBateria); Reinicio = $false
        Apply = {
            $act = (powercfg /getactivescheme) -join ' '
            $prev = [regex]::Match($act, '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}').Value
            $out = (powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61) -join ' '
            $nuevo = [regex]::Match($out, '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}').Value
-           if (-not $nuevo) { throw 'Este equipo no soporta el plan Maximo rendimiento.' }
+           if (-not $nuevo) { throw 'Este equipo no soporta el plan Máximo rendimiento.' }
            powercfg -setactive $nuevo | Out-Null
            $script:State += [pscustomobject]@{ Tweak='energia'; Path='powercfg'; Name='previo'; Existed=$true; Value=$prev; Type='' }
            $script:State += [pscustomobject]@{ Tweak='energia'; Path='powercfg'; Name='creado'; Existed=$true; Value=$nuevo; Type='' }
        }
        Undo = {
-           $prev  = ($script:State | Where-Object { $_.Tweak -eq 'energia' -and $_.Name -eq 'previo' }).Value
+           $prev   = ($script:State | Where-Object { $_.Tweak -eq 'energia' -and $_.Name -eq 'previo' }).Value
            $creado = ($script:State | Where-Object { $_.Tweak -eq 'energia' -and $_.Name -eq 'creado' }).Value
            if ($prev)   { powercfg -setactive $prev | Out-Null }
            if ($creado) { powercfg -delete $creado | Out-Null }
@@ -98,7 +117,7 @@ $Tweaks = @(
        } },
 
     @{ Id='gamemode'; Nombre='Activar Modo Juego'; Riesgo='Bajo'
-       Desc='Prioriza recursos para el juego y evita que Windows Update interrumpa.'
+       Desc='Prioriza recursos para el juego y evita interrupciones de Windows Update.'
        Default=$true; Reinicio=$false
        Apply = {
            Set-Reg 'gamemode' 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled' 1
@@ -106,15 +125,15 @@ $Tweaks = @(
        } },
 
     @{ Id='dvr'; Nombre='Desactivar captura en segundo plano (Game DVR)'; Riesgo='Bajo'
-       Desc='Evita que Xbox Game Bar grabe en segundo plano. Perderas la grabacion con Win+G.'
+       Desc='Evita que Xbox Game Bar grabe en segundo plano. Perderás la grabación con Win+G.'
        Default=$true; Reinicio=$false
        Apply = {
            Set-Reg 'dvr' 'HKCU:\System\GameConfigStore' 'GameDVR_Enabled' 0
            Set-Reg 'dvr' 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'AppCaptureEnabled' 0
        } },
 
-    @{ Id='mouse'; Nombre='Desactivar precision del puntero (aceleracion)'; Riesgo='Bajo'
-       Desc='Movimiento 1:1 del mouse, mejor para shooters. Se nota tras cerrar sesion.'
+    @{ Id='mouse'; Nombre='Desactivar aceleración del mouse'; Riesgo='Bajo'
+       Desc='Movimiento 1:1, mejor puntería en shooters. Se nota tras cerrar sesión.'
        Default=$true; Reinicio=$true
        Apply = {
            Set-Reg 'mouse' 'HKCU:\Control Panel\Mouse' 'MouseSpeed' '0' 'String'
@@ -130,7 +149,7 @@ $Tweaks = @(
        } },
 
     @{ Id='animaciones'; Nombre='Quitar animaciones y transparencias'; Riesgo='Bajo'
-       Desc='Interfaz mas ligera. Ayuda sobre todo en equipos viejos.'
+       Desc='Interfaz más ligera. Ayuda sobre todo en equipos viejos.'
        Default=$false; Reinicio=$true
        Apply = {
            Set-Reg 'animaciones' 'HKCU:\Control Panel\Desktop\WindowMetrics' 'MinAnimate' '0' 'String'
@@ -138,7 +157,7 @@ $Tweaks = @(
            Set-Reg 'animaciones' 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'EnableTransparency' 0
        } },
 
-    @{ Id='widgets'; Nombre='Quitar Widgets y boton de Copilot de la barra'; Riesgo='Bajo'
+    @{ Id='widgets'; Nombre='Quitar Widgets y botón de Copilot de la barra'; Riesgo='Bajo'
        Desc='Menos procesos y ruido. En algunas versiones de Windows el cambio puede ser bloqueado.'
        Default=$false; Reinicio=$true
        Apply = {
@@ -146,18 +165,18 @@ $Tweaks = @(
            Set-Reg 'widgets' 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'ShowCopilotButton' 0
        } },
 
-    @{ Id='hags'; Nombre='Programacion de GPU por hardware (HAGS)'; Riesgo='Medio'
-       Desc='Resultados mixtos segun las pruebas. Mide tus juegos y revierte si ves caidas, tearing o fallos.'
+    @{ Id='hags'; Nombre='Programación de GPU por hardware (HAGS)'; Riesgo='Medio'
+       Desc='Resultados mixtos según las pruebas. Mide tus juegos y revierte si ves caídas de FPS, tearing o fallos.'
        Default=$false; Reinicio=$true
        Apply = { Set-Reg 'hags' 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' 'HwSchMode' 2 } },
 
-    @{ Id='vbs'; Nombre='Desactivar Integridad de memoria (VBS/HVCI)'; Riesgo='ALTO'
-       Desc='Hasta ~15% mas FPS segun Tom''s Hardware, pero quitas una proteccion real contra malware. Windows puede reactivarla.'
+    @{ Id='vbs'; Nombre='Desactivar Integridad de memoria (VBS/HVCI)'; Riesgo='Alto'
+       Desc='Hasta ~15% más FPS según Tom''s Hardware, pero quitas una protección real contra malware. Windows puede reactivarla.'
        Default=$false; Reinicio=$true
        Apply = { Set-Reg 'vbs' 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled' 0 } },
 
-    @{ Id='limpieza'; Nombre='Limpieza de temporales y cache'; Riesgo='Bajo'
-       Desc='Borra temporales, cache de Windows Update y papelera. No se puede revertir (solo es basura).'
+    @{ Id='limpieza'; Nombre='Limpieza de temporales y caché'; Riesgo='Bajo'
+       Desc='Borra temporales, caché de Windows Update y papelera. No se puede revertir (solo es basura).'
        Default=$true; Reinicio=$false; SinUndo=$true
        Apply = {
            $antes = Get-FreeGB
@@ -169,99 +188,268 @@ $Tweaks = @(
            Remove-Item "$env:ProgramData\Microsoft\Windows\WER\ReportQueue\*" -Recurse -Force -ErrorAction SilentlyContinue
            Clear-RecycleBin -Force -ErrorAction SilentlyContinue
            ipconfig /flushdns | Out-Null
-           Log ("   Espacio libre en C: {0} GB -> {1} GB" -f $antes, (Get-FreeGB)) 'Cyan'
+           Log ("   Espacio libre en C: {0} GB -> {1} GB" -f $antes, (Get-FreeGB))
        } }
 )
 
+# ---------------- Interfaz (XAML) ----------------
+$xamlText = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Mi Optimizador" Width="800" Height="780" MinWidth="660" MinHeight="560"
+        WindowStartupLocation="CenterScreen" Background="#12141A" FontFamily="Segoe UI">
+  <Window.Resources>
+    <Style x:Key="Switch" TargetType="ToggleButton">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ToggleButton">
+            <Grid Width="46" Height="26">
+              <Border x:Name="Track" CornerRadius="13" Background="#3A3F4B"/>
+              <Ellipse x:Name="Knob" Width="20" Height="20" Fill="White" HorizontalAlignment="Left" Margin="3,0,0,0"/>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="Track" Property="Background" Value="#4C8DFF"/>
+                <Setter TargetName="Knob" Property="HorizontalAlignment" Value="Right"/>
+                <Setter TargetName="Knob" Property="Margin" Value="0,0,3,0"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Btn" TargetType="Button">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="20,11">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Opacity" Value="0.85"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Bd" Property="Opacity" Value="0.4"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+  <Grid Margin="26,22,26,22">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+
+    <DockPanel Grid.Row="0" Margin="0,0,0,16">
+      <Border DockPanel.Dock="Right" Background="#1C1F28" CornerRadius="10" Padding="14,8" VerticalAlignment="Top">
+        <TextBlock x:Name="Espacio" Foreground="#9AA3B2" FontSize="12.5"/>
+      </Border>
+      <StackPanel>
+        <TextBlock Text="Mi Optimizador" Foreground="White" FontSize="28" FontWeight="Bold"/>
+        <TextBlock Foreground="#9AA3B2" FontSize="13.5" Margin="0,4,0,0" TextWrapping="Wrap"
+                   Text="Activa lo que quieras y pulsa Aplicar. Para deshacer un ajuste, actívalo y pulsa Revertir."/>
+      </StackPanel>
+    </DockPanel>
+
+    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+      <StackPanel x:Name="Lista" Margin="0,0,8,0"/>
+    </ScrollViewer>
+
+    <Border Grid.Row="2" Background="#0D0F14" CornerRadius="10" Margin="0,8,0,14">
+      <TextBox x:Name="Registro" Height="110" IsReadOnly="True" Background="Transparent" BorderThickness="0"
+               Foreground="#9AA3B2" FontFamily="Consolas" FontSize="12" Padding="12,10"
+               VerticalScrollBarVisibility="Auto" TextWrapping="Wrap"/>
+    </Border>
+
+    <DockPanel Grid.Row="3" LastChildFill="False">
+      <Button x:Name="BtnAplicar" DockPanel.Dock="Left" Style="{StaticResource Btn}" Background="#4C8DFF" Content="Aplicar seleccionados"/>
+      <Button x:Name="BtnRevertir" DockPanel.Dock="Left" Style="{StaticResource Btn}" Background="#3A3F4B" Content="Revertir seleccionados" Margin="10,0,0,0"/>
+      <Button x:Name="BtnInicio" DockPanel.Dock="Right" Style="{StaticResource Btn}" Background="#3A3F4B" Content="Programas de inicio"/>
+    </DockPanel>
+  </Grid>
+</Window>
+'@
+
+[xml]$xaml = $xamlText
+$window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$script:Window = $window
+$script:LogBox = $window.FindName('Registro')
+$Lista        = $window.FindName('Lista')
+$BtnAplicar   = $window.FindName('BtnAplicar')
+$BtnRevertir  = $window.FindName('BtnRevertir')
+$BtnInicio    = $window.FindName('BtnInicio')
+$LblEspacio   = $window.FindName('Espacio')
+
+function Brush([string]$hex) { (New-Object Windows.Media.BrushConverter).ConvertFromString($hex) }
+function Update-Space { $LblEspacio.Text = "Espacio libre en C:  $(Get-FreeGB) GB" }
+
+# ---------------- Tarjetas de ajustes ----------------
+$toggles = @{}
+$chips   = @{}
+
+foreach ($t in $Tweaks) {
+    $card = New-Object Windows.Controls.Border
+    $card.Background   = Brush '#1C1F28'
+    $card.CornerRadius = New-Object Windows.CornerRadius 12
+    $card.Padding      = New-Object Windows.Thickness 16
+    $card.Margin       = New-Object Windows.Thickness 0, 0, 0, 10
+
+    $g = New-Object Windows.Controls.Grid
+    $c1 = New-Object Windows.Controls.ColumnDefinition; $c1.Width = [Windows.GridLength]::Auto
+    $c2 = New-Object Windows.Controls.ColumnDefinition; $c2.Width = New-Object Windows.GridLength 1, 'Star'
+    $c3 = New-Object Windows.Controls.ColumnDefinition; $c3.Width = [Windows.GridLength]::Auto
+    $g.ColumnDefinitions.Add($c1); $g.ColumnDefinitions.Add($c2); $g.ColumnDefinitions.Add($c3)
+
+    # Interruptor
+    $tg = New-Object Windows.Controls.Primitives.ToggleButton
+    $tg.Style = $window.FindResource('Switch')
+    $tg.IsChecked = [bool]$t.Default
+    $tg.VerticalAlignment = 'Center'
+    $tg.Margin = New-Object Windows.Thickness 0, 0, 16, 0
+    [Windows.Controls.Grid]::SetColumn($tg, 0)
+    $g.Children.Add($tg) | Out-Null
+    $toggles[$t.Id] = $tg
+
+    # Titulo y descripcion
+    $sp = New-Object Windows.Controls.StackPanel
+    $sp.VerticalAlignment = 'Center'
+    $title = New-Object Windows.Controls.TextBlock
+    $title.Text = $t.Nombre
+    $title.Foreground = Brush '#FFFFFF'
+    $title.FontSize = 15
+    $title.FontWeight = [Windows.FontWeights]::SemiBold
+    $title.TextWrapping = 'Wrap'
+    $desc = New-Object Windows.Controls.TextBlock
+    $desc.Text = $t.Desc
+    $desc.Foreground = Brush '#9AA3B2'
+    $desc.FontSize = 12.5
+    $desc.TextWrapping = 'Wrap'
+    $desc.Margin = New-Object Windows.Thickness 0, 3, 0, 0
+    $sp.Children.Add($title) | Out-Null
+    $sp.Children.Add($desc)  | Out-Null
+    [Windows.Controls.Grid]::SetColumn($sp, 1)
+    $g.Children.Add($sp) | Out-Null
+
+    # Etiqueta de riesgo y estado
+    $right = New-Object Windows.Controls.StackPanel
+    $right.VerticalAlignment = 'Center'
+    $right.Margin = New-Object Windows.Thickness 14, 0, 0, 0
+    $badge = New-Object Windows.Controls.Border
+    $badge.Background = Brush $(switch ($t.Riesgo) { 'Bajo' { '#1F7A4D' } 'Medio' { '#9A6B00' } default { '#A33A3A' } })
+    $badge.CornerRadius = New-Object Windows.CornerRadius 6
+    $badge.Padding = New-Object Windows.Thickness 9, 3, 9, 3
+    $badge.HorizontalAlignment = 'Right'
+    $bt = New-Object Windows.Controls.TextBlock
+    $bt.Text = "Riesgo " + $t.Riesgo.ToLower()
+    $bt.Foreground = Brush '#FFFFFF'
+    $bt.FontSize = 11
+    $badge.Child = $bt
+    $chip = New-Object Windows.Controls.TextBlock
+    $chip.Text = [string][char]0x2713 + ' Aplicado'
+    $chip.Foreground = Brush '#4ADE80'
+    $chip.FontSize = 11.5
+    $chip.HorizontalAlignment = 'Right'
+    $chip.Margin = New-Object Windows.Thickness 0, 6, 0, 0
+    $chip.Visibility = 'Collapsed'
+    $right.Children.Add($badge) | Out-Null
+    $right.Children.Add($chip)  | Out-Null
+    [Windows.Controls.Grid]::SetColumn($right, 2)
+    $g.Children.Add($right) | Out-Null
+    $chips[$t.Id] = $chip
+
+    $card.Child = $g
+    $Lista.Children.Add($card) | Out-Null
+}
+
+function Refresh-Chips {
+    foreach ($t in $Tweaks) {
+        if (Is-Applied $t.Id) { $chips[$t.Id].Visibility = 'Visible' } else { $chips[$t.Id].Visibility = 'Collapsed' }
+    }
+}
+
+function Set-Busy([bool]$busy) {
+    foreach ($b in @($BtnAplicar, $BtnRevertir, $BtnInicio)) { $b.IsEnabled = -not $busy }
+    if ($busy) { $window.Cursor = [Windows.Input.Cursors]::Wait } else { $window.Cursor = $null }
+    Pump
+}
+
 # ---------------- Punto de restauracion ----------------
 function New-RestorePoint {
+    Log 'Creando punto de restauración...'
     try {
         Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction SilentlyContinue
         Checkpoint-Computer -Description 'Mi Optimizador' -RestorePointType 'MODIFY_SETTINGS'
-        Log 'Punto de restauracion creado.' 'Green'
+        Log 'Punto de restauración creado.'
         return $true
     } catch {
-        Log "No se pudo crear el punto de restauracion: $($_.Exception.Message)" 'Yellow'
-        Log '(Windows solo permite uno cada 24 h por defecto.)' 'DarkGray'
-        $r = Read-Host 'Continuar de todos modos? (S/N)'
-        return ($r -match '^[sS]')
+        Log "No se pudo crear el punto de restauración: $($_.Exception.Message)"
+        $r = Msg "No se pudo crear el punto de restauración.`n(Windows solo permite uno cada 24 horas por defecto.)`n`n¿Continuar de todos modos?" 'Punto de restauración' 'YesNo' 'Warning'
+        return ($r -eq 'Yes')
     }
 }
 
-# ---------------- Menu ----------------
-$sel = @{}
-foreach ($t in $Tweaks) { $sel[$t.Id] = [bool]$t.Default }
-$hayReinicio = $false
+# ---------------- Acciones ----------------
+function Invoke-Aplicar {
+    $lista = @($Tweaks | Where-Object { $toggles[$_.Id].IsChecked })
+    if ($lista.Count -eq 0) { Msg 'Activa al menos un ajuste.' | Out-Null; return }
 
-function Show-Menu {
-    Clear-Host
-    Write-Host '==============================================' -ForegroundColor Cyan
-    Write-Host '   MI OPTIMIZADOR DE WINDOWS' -ForegroundColor Cyan
-    Write-Host '==============================================' -ForegroundColor Cyan
-    Write-Host ''
-    $i = 1
-    foreach ($t in $Tweaks) {
-        $marca = if ($sel[$t.Id]) { 'X' } else { ' ' }
-        $col = switch ($t.Riesgo) { 'Bajo' { 'Green' } 'Medio' { 'Yellow' } default { 'Red' } }
-        $est = if (Is-Applied $t.Id) { ' (aplicado)' } else { '' }
-        Write-Host ("[{0}] {1,2}. {2}{3}" -f $marca, $i, $t.Nombre, $est) -ForegroundColor $col
-        Write-Host ("        Riesgo: {0}. {1}" -f $t.Riesgo, $t.Desc) -ForegroundColor DarkGray
-        $i++
+    if ($lista | Where-Object { $_.Id -eq 'vbs' }) {
+        $r = Msg "Vas a desactivar la Integridad de memoria (VBS/HVCI).`n`nEs una protección de seguridad real contra malware. ¿Seguro?" 'Confirmar ajuste de riesgo alto' 'YesNo' 'Warning'
+        if ($r -ne 'Yes') { $toggles['vbs'].IsChecked = $false; $lista = @($lista | Where-Object { $_.Id -ne 'vbs' }) }
     }
-    Write-Host ''
-    Write-Host ' Numeros = marcar/desmarcar   A = aplicar marcados   R = revertir marcados' -ForegroundColor White
-    Write-Host ' S = abrir programas de inicio   Q = salir' -ForegroundColor White
-    Write-Host ''
-}
+    if ($lista.Count -eq 0) { return }
 
-while ($true) {
-    Show-Menu
-    $in = Read-Host 'Opcion'
-    foreach ($tok in ($in -split '[ ,]+' | Where-Object { $_ })) {
-        if ($tok -match '^\d+$') {
-            $n = [int]$tok
-            if ($n -ge 1 -and $n -le $Tweaks.Count) { $id = $Tweaks[$n-1].Id; $sel[$id] = -not $sel[$id] }
-        } else {
-            switch ($tok.ToUpper()) {
-                'S' { Start-Process taskmgr.exe '/0 /startup'; Start-Sleep 1 }
-                'Q' { Write-Host 'Hasta luego.'; return }
-                'A' {
-                    $lista = @($Tweaks | Where-Object { $sel[$_.Id] })
-                    if ($lista.Count -eq 0) { Read-Host 'No hay nada marcado. Enter para volver' | Out-Null; break }
-                    if ($lista | Where-Object { $_.Id -eq 'vbs' }) {
-                        Write-Host 'Vas a desactivar una proteccion de seguridad (VBS/HVCI).' -ForegroundColor Red
-                        if ((Read-Host 'Escribe SI para confirmar') -ne 'SI') { $sel['vbs'] = $false; $lista = @($lista | Where-Object { $_.Id -ne 'vbs' }) }
-                    }
-                    if ($lista.Count -eq 0) { break }
-                    Write-Host ''
-                    if (-not (New-RestorePoint)) { break }
-                    foreach ($t in $lista) {
-                        Log ("Aplicando: " + $t.Nombre) 'White'
-                        try {
-                            if ((-not $t.SinUndo) -and (Is-Applied $t.Id)) { Log '   Ya estaba aplicado.' 'DarkGray'; continue }
-                            & $t.Apply
-                            if ($t.Reinicio) { $hayReinicio = $true }
-                            Save-State
-                            Log '   Listo.' 'Green'
-                        } catch { Log ("   Error: " + $_.Exception.Message) 'Red' }
-                    }
-                    if ($hayReinicio) { Log 'Algunos cambios necesitan reiniciar o cerrar sesion para verse.' 'Yellow' }
-                    Read-Host 'Enter para volver al menu' | Out-Null
-                }
-                'R' {
-                    $lista = @($Tweaks | Where-Object { $sel[$_.Id] -and -not $_.SinUndo })
-                    foreach ($t in $lista) {
-                        if (-not (Is-Applied $t.Id)) { continue }
-                        Log ("Revirtiendo: " + $t.Nombre) 'White'
-                        try {
-                            if ($t.Id -eq 'energia') { & $t.Undo } else { Restore-Reg $t.Id }
-                            Save-State
-                            Log '   Revertido.' 'Green'
-                        } catch { Log ("   Error: " + $_.Exception.Message) 'Red' }
-                    }
-                    Read-Host 'Enter para volver al menu' | Out-Null
-                }
-            }
+    Set-Busy $true
+    try {
+        if (-not (New-RestorePoint)) { Log 'Cancelado.'; return }
+        $reinicio = $false
+        foreach ($t in $lista) {
+            Log ("Aplicando: " + $t.Nombre)
+            try {
+                if ((-not $t.SinUndo) -and (Is-Applied $t.Id)) { Log '   Ya estaba aplicado.'; continue }
+                & $t.Apply
+                if ($t.Reinicio) { $reinicio = $true }
+                Save-State
+                Log '   Listo.'
+            } catch { Log ("   Error: " + $_.Exception.Message) }
         }
-    }
+        Refresh-Chips
+        Update-Space
+        if ($reinicio) { Log 'Algunos cambios necesitan cerrar sesión o reiniciar para verse.' }
+        Log 'Terminado.'
+    } finally { Set-Busy $false }
 }
+
+function Invoke-Revertir {
+    $lista = @($Tweaks | Where-Object { $toggles[$_.Id].IsChecked -and -not $_.SinUndo -and (Is-Applied $_.Id) })
+    if ($lista.Count -eq 0) { Msg 'No hay ajustes aplicados entre los que activaste.' | Out-Null; return }
+    Set-Busy $true
+    try {
+        foreach ($t in $lista) {
+            Log ("Revirtiendo: " + $t.Nombre)
+            try {
+                if ($t.Id -eq 'energia') { & $t.Undo } else { Restore-Reg $t.Id }
+                Save-State
+                Log '   Revertido.'
+            } catch { Log ("   Error: " + $_.Exception.Message) }
+        }
+        Refresh-Chips
+        Log 'Terminado.'
+    } finally { Set-Busy $false }
+}
+
+$BtnAplicar.Add_Click({  try { Invoke-Aplicar }  catch { Log ("Error inesperado: " + $_.Exception.Message); Set-Busy $false } })
+$BtnRevertir.Add_Click({ try { Invoke-Revertir } catch { Log ("Error inesperado: " + $_.Exception.Message); Set-Busy $false } })
+$BtnInicio.Add_Click({   Start-Process taskmgr.exe '/0 /startup' })
+
+Refresh-Chips
+Update-Space
+Log 'Listo. Activa lo que quieras y pulsa "Aplicar seleccionados".'
+$window.ShowDialog() | Out-Null
