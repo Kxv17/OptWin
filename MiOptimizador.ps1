@@ -1,5 +1,5 @@
 # ==========================================================
-#  MI OPTIMIZADOR DE WINDOWS 
+#  MI OPTIMIZADOR DE WINDOWS  (version con interfaz grafica)
 #  - Todo es local: no descarga ni ejecuta nada de internet
 #  - Cada ajuste guarda el valor original y se puede revertir
 #  - Crea un punto de restauracion antes de aplicar
@@ -165,16 +165,6 @@ $Tweaks = @(
            Set-Reg 'widgets' 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'ShowCopilotButton' 0
        } },
 
-    @{ Id='hags'; Nombre='Programación de GPU por hardware (HAGS)'; Riesgo='Medio'
-       Desc='Resultados mixtos según las pruebas. Mide tus juegos y revierte si ves caídas de FPS, tearing o fallos.'
-       Default=$false; Reinicio=$true
-       Apply = { Set-Reg 'hags' 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' 'HwSchMode' 2 } },
-
-    @{ Id='vbs'; Nombre='Desactivar Integridad de memoria (VBS/HVCI)'; Riesgo='Alto'
-       Desc='Hasta ~15% más FPS según Tom''s Hardware, pero quitas una protección real contra malware. Windows puede reactivarla.'
-       Default=$false; Reinicio=$true
-       Apply = { Set-Reg 'vbs' 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled' 0 } },
-
     @{ Id='limpieza'; Nombre='Limpieza de temporales y caché'; Riesgo='Bajo'
        Desc='Borra temporales, caché de Windows Update, reportes de errores, volcados de memoria, papelera y caché DNS. No se puede revertir (solo es basura).'
        Default=$true; Reinicio=$false; SinUndo=$true
@@ -207,7 +197,12 @@ $Tweaks = @(
            $p = Start-Process dism.exe -ArgumentList '/online /Cleanup-Image /StartComponentCleanup' -WindowStyle Hidden -PassThru
            while (-not $p.HasExited) { Start-Sleep -Milliseconds 300; Pump }
            Log ("   Espacio libre en C: {0} GB -> {1} GB" -f $antes, (Get-FreeGB))
-       } }
+       } },
+
+    @{ Id='vbs'; Nombre='Desactivar Integridad de memoria (VBS/HVCI)'; Riesgo='Alto'
+       Desc='Hasta ~15% más FPS según Tom''s Hardware, pero quitas una protección real contra malware. Windows puede reactivarla.'
+       Default=$false; Reinicio=$true
+       Apply = { Set-Reg 'vbs' 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled' 0 } }
 )
 
 # ---------------- Interfaz (XAML) ----------------
@@ -463,9 +458,189 @@ function Invoke-Revertir {
     } finally { Set-Busy $false }
 }
 
+# ---------------- Programas de inicio ----------------
+# Windows guarda el estado (activado/desactivado) en StartupApproved, igual que el Administrador de tareas.
+# Desactivar NO borra nada: solo marca el programa para que no arranque. Se puede volver a activar.
+$script:ApprovedBase = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved'
+
+function Get-StartupEnabled([string]$Tipo, [string]$Valor) {
+    $k = "$script:ApprovedBase\$Tipo"
+    if (-not (Test-Path $k)) { return $true }
+    $b = (Get-Item -LiteralPath $k).GetValue($Valor)
+    if ($b -is [byte[]] -and $b.Length -gt 0) { return (($b[0] % 2) -eq 0) }
+    return $true
+}
+
+function Set-StartupState($Item, [bool]$Enable) {
+    $k = "$script:ApprovedBase\$($Item.Tipo)"
+    if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
+    $bytes = New-Object byte[] 12
+    if ($Enable) {
+        $bytes[0] = 2
+    } else {
+        $bytes[0] = 3
+        $ft = [BitConverter]::GetBytes([DateTime]::UtcNow.ToFileTimeUtc())
+        [Array]::Copy($ft, 0, $bytes, 4, 8)
+    }
+    Set-ItemProperty -Path $k -Name $Item.Valor -Value ([byte[]]$bytes) -Type Binary
+}
+
+function Get-StartupItems {
+    $items = @()
+    $runKeys = @(
+        @{ Path='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run';                 Tipo='Run';   Origen='Usuario' },
+        @{ Path='HKLM:\Software\Microsoft\Windows\CurrentVersion\Run';                 Tipo='Run';   Origen='Sistema' },
+        @{ Path='HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run';     Tipo='Run32'; Origen='Sistema (32 bits)' }
+    )
+    foreach ($rk in $runKeys) {
+        if (-not (Test-Path $rk.Path)) { continue }
+        $key = Get-Item -LiteralPath $rk.Path
+        foreach ($n in $key.GetValueNames()) {
+            if (-not $n) { continue }
+            $items += [pscustomobject]@{
+                Nombre = $n; Comando = [string]$key.GetValue($n); Origen = $rk.Origen
+                Tipo = $rk.Tipo; Valor = $n; Activo = (Get-StartupEnabled $rk.Tipo $n)
+            }
+        }
+    }
+    $carpetas = @(
+        @{ Dir = [Environment]::GetFolderPath('Startup');       Origen = 'Carpeta de inicio (usuario)' },
+        @{ Dir = [Environment]::GetFolderPath('CommonStartup'); Origen = 'Carpeta de inicio (todos)' }
+    )
+    foreach ($f in $carpetas) {
+        if (-not $f.Dir -or -not (Test-Path $f.Dir)) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $f.Dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' })) {
+            $items += [pscustomobject]@{
+                Nombre = [IO.Path]::GetFileNameWithoutExtension($file.Name); Comando = $file.FullName; Origen = $f.Origen
+                Tipo = 'StartupFolder'; Valor = $file.Name; Activo = (Get-StartupEnabled 'StartupFolder' $file.Name)
+            }
+        }
+    }
+    return @($items | Sort-Object Nombre)
+}
+
+function Show-Startup {
+    $xamlInicio = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Programas de inicio" Width="720" Height="660" MinWidth="560" MinHeight="420"
+        WindowStartupLocation="CenterOwner" Background="#12141A" FontFamily="Segoe UI">
+  <Grid Margin="24,20,24,20">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <StackPanel Grid.Row="0" Margin="0,0,0,14">
+      <TextBlock Text="Programas de inicio" Foreground="White" FontSize="26" FontWeight="Bold"/>
+      <TextBlock Foreground="#9AA3B2" FontSize="13" Margin="0,4,0,0" TextWrapping="Wrap"
+                 Text="Interruptor encendido = el programa arranca con Windows. Los cambios se aplican al instante y no borran nada: puedes volver a activarlo cuando quieras."/>
+      <TextBlock Foreground="#E0B04A" FontSize="12.5" Margin="0,6,0,0" TextWrapping="Wrap"
+                 Text="Consejo: deja activos el antivirus, los drivers de audio, gráficos y touchpad. Lo que suele sobrar: lanzadores de juegos, Teams, Spotify, Discord, actualizadores."/>
+    </StackPanel>
+    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+      <StackPanel x:Name="Items" Margin="0,0,8,0"/>
+    </ScrollViewer>
+    <Button x:Name="BtnCerrar" Grid.Row="2" Content="Cerrar" HorizontalAlignment="Right" Margin="0,14,0,0"/>
+  </Grid>
+</Window>
+'@
+    [xml]$x = $xamlInicio
+    $w = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $x))
+    $w.Owner = $window
+    $panel  = $w.FindName('Items')
+    $cerrar = $w.FindName('BtnCerrar')
+    $cerrar.Style = $window.FindResource('Btn')
+    $cerrar.Background = Brush '#3A3F4B'
+    $cerrar.Add_Click({ param($s, $e) [Windows.Window]::GetWindow($s).Close() })
+
+    $items = @(Get-StartupItems)
+    if ($items.Count -eq 0) {
+        $vacio = New-Object Windows.Controls.TextBlock
+        $vacio.Text = 'No se encontraron programas de inicio.'
+        $vacio.Foreground = Brush '#9AA3B2'
+        $vacio.FontSize = 14
+        $panel.Children.Add($vacio) | Out-Null
+    }
+
+    $cambio = {
+        param($s, $e)
+        try {
+            $activar = [bool]$s.IsChecked
+            Set-StartupState $s.Tag $activar
+            $txt = if ($activar) { 'activado' } else { 'desactivado' }
+            Log ("Inicio: " + $s.Tag.Nombre + " " + $txt)
+        } catch {
+            Msg ("No se pudo cambiar este programa: " + $_.Exception.Message) 'Programas de inicio' 'OK' 'Error' | Out-Null
+        }
+    }
+
+    foreach ($it in $items) {
+        $card = New-Object Windows.Controls.Border
+        $card.Background   = Brush '#1C1F28'
+        $card.CornerRadius = New-Object Windows.CornerRadius 10
+        $card.Padding      = New-Object Windows.Thickness 14, 12, 14, 12
+        $card.Margin       = New-Object Windows.Thickness 0, 0, 0, 8
+
+        $g = New-Object Windows.Controls.Grid
+        $c1 = New-Object Windows.Controls.ColumnDefinition; $c1.Width = [Windows.GridLength]::Auto
+        $c2 = New-Object Windows.Controls.ColumnDefinition; $c2.Width = New-Object Windows.GridLength 1, 'Star'
+        $c3 = New-Object Windows.Controls.ColumnDefinition; $c3.Width = [Windows.GridLength]::Auto
+        $g.ColumnDefinitions.Add($c1); $g.ColumnDefinitions.Add($c2); $g.ColumnDefinitions.Add($c3)
+
+        $tg = New-Object Windows.Controls.Primitives.ToggleButton
+        $tg.Style = $window.FindResource('Switch')
+        $tg.IsChecked = [bool]$it.Activo
+        $tg.Tag = $it
+        $tg.VerticalAlignment = 'Center'
+        $tg.Margin = New-Object Windows.Thickness 0, 0, 14, 0
+        $tg.Add_Checked($cambio)
+        $tg.Add_Unchecked($cambio)
+        [Windows.Controls.Grid]::SetColumn($tg, 0)
+        $g.Children.Add($tg) | Out-Null
+
+        $sp = New-Object Windows.Controls.StackPanel
+        $sp.VerticalAlignment = 'Center'
+        $nom = New-Object Windows.Controls.TextBlock
+        $nom.Text = $it.Nombre
+        $nom.Foreground = Brush '#FFFFFF'
+        $nom.FontSize = 14.5
+        $nom.FontWeight = [Windows.FontWeights]::SemiBold
+        $cmd = New-Object Windows.Controls.TextBlock
+        $cmd.Text = $it.Comando
+        $cmd.ToolTip = $it.Comando
+        $cmd.Foreground = Brush '#7C8596'
+        $cmd.FontSize = 11.5
+        $cmd.TextTrimming = 'CharacterEllipsis'
+        $cmd.Margin = New-Object Windows.Thickness 0, 2, 0, 0
+        $sp.Children.Add($nom) | Out-Null
+        $sp.Children.Add($cmd) | Out-Null
+        [Windows.Controls.Grid]::SetColumn($sp, 1)
+        $g.Children.Add($sp) | Out-Null
+
+        $badge = New-Object Windows.Controls.Border
+        $badge.Background = Brush '#2A2F3B'
+        $badge.CornerRadius = New-Object Windows.CornerRadius 6
+        $badge.Padding = New-Object Windows.Thickness 9, 3, 9, 3
+        $badge.Margin = New-Object Windows.Thickness 12, 0, 0, 0
+        $badge.VerticalAlignment = 'Center'
+        $bt = New-Object Windows.Controls.TextBlock
+        $bt.Text = $it.Origen
+        $bt.Foreground = Brush '#9AA3B2'
+        $bt.FontSize = 11
+        $badge.Child = $bt
+        [Windows.Controls.Grid]::SetColumn($badge, 2)
+        $g.Children.Add($badge) | Out-Null
+
+        $card.Child = $g
+        $panel.Children.Add($card) | Out-Null
+    }
+    $w.ShowDialog() | Out-Null
+}
+
 $BtnAplicar.Add_Click({  try { Invoke-Aplicar }  catch { Log ("Error inesperado: " + $_.Exception.Message); Set-Busy $false } })
 $BtnRevertir.Add_Click({ try { Invoke-Revertir } catch { Log ("Error inesperado: " + $_.Exception.Message); Set-Busy $false } })
-$BtnInicio.Add_Click({   Start-Process taskmgr.exe '/0 /startup' })
+$BtnInicio.Add_Click({ try { Show-Startup } catch { Log ("Error en programas de inicio: " + $_.Exception.Message) } })
 
 Refresh-Chips
 Update-Space
